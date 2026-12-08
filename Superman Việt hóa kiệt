@@ -1,0 +1,12 @@
+-- BƯỚC 1: Chạy KIET super
+loadstring(game:HttpGet(
+    "https://raw.githubusercontent.com/kiettapedit-cyber/Ki-t.superman-/refs/heads/main/KIET%20super"
+))()
+
+-- BƯỚC 2: Chờ 3 giây
+task.wait(3)
+
+-- BƯỚC 3: Chạy KIET Dịch ALL
+loadstring(game:HttpGet(
+    "https://raw.githubusercontent.com/kiettapedit-cyber/Ki-t-D-ch-ngon-ng-/refs/heads/main/D%E1%BB%8Bch%20Ng%C3%B4n%20ng%E1%BB%AF%20VN"
+))()
