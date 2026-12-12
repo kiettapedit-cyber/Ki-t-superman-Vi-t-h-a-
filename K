@@ -1,0 +1,1775 @@
+--[[
+    LUFFY GEAR SYSTEM V1 (ban day du: Gear 1 / 2 / 4 / 5)  |  Delta Executor Mobile
+    ---------------------------------------------------------------------------
+    - Toan bo hieu ung / animation chay PHIA CLIENT (chi ban thay).
+    - KHONG dung animation ID hay tai nguyen ngoai:
+        * Animation: tu tao bang cach xoay khop Motor6D (R15 + R6).
+        * Hieu ung: ParticleEmitter / Trail / Highlight / Part / Fire mac dinh.
+        * Am thanh: de trong, tu dien ID ban CO QUYEN dung vao CONFIG.SOUNDS.
+    - Skill KHONG gay sat thuong. Neu ban la chu game va muon skill tac dong
+      len nguoi choi khac, dat RemoteEvent (CONFIG.SERVER_REMOTE) va xu ly +
+      kiem tra hop le tren SERVER (xem mau o cuoi file).
+
+    CAU TRUC:
+      1. CONFIG            6. Gear FX (bat/tat theo tung giai doan)
+      2. State             7. Skill
+      3. Nhan vat          8. Transform / Reset
+      4. Animation         9. GUI
+      5. FX helper
+]]
+
+---------------------------------------------------------------------
+-- SERVICES
+---------------------------------------------------------------------
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local Debris = game:GetService("Debris")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LP = Players.LocalPlayer
+if not LP then return end
+
+-- Don dep ban cu neu chay lai script (khong bi nhan doi GUI / hieu ung)
+local ENV = (getgenv and getgenv()) or _G
+if ENV.__LuffyGearV1 then
+    pcall(ENV.__LuffyGearV1)
+    ENV.__LuffyGearV1 = nil
+end
+
+local connections = {}
+local function track(c)
+    connections[#connections + 1] = c
+    return c
+end
+
+---------------------------------------------------------------------
+-- 1. CONFIG (de chinh sua)
+---------------------------------------------------------------------
+local CONFIG = {
+    -- He so toc do khi bat Gear (1 = khong doi). Chi nen chinh khi test
+    -- trong game cua chinh ban.
+    SPEED_MULT = { [1] = 1, [2] = 1, [4] = 1, [5] = 1 },
+
+    -- Gear 4 phong to than (chi R15 co BodyScale values)
+    BOUNDMAN_SCALE = { width = 1.3, height = 1.08, depth = 1.3, head = 1.05 },
+
+    -- Giant Form (Gear 5, skill 4)
+    GIANT_SCALE = 2.5,
+    GIANT_TIME = 8,
+
+    CAMERA_SHAKE = true,
+
+    -- Am thanh: dien ID (so hoac "rbxassetid://...") cua am thanh BAN CO QUYEN DUNG.
+    -- De "" = khong phat. Key skill = gear*10 + so thu tu (Jet Pistol = 21).
+    SOUNDS = {
+        transform = { [1] = "", [2] = "", [4] = "", [5] = "" },
+        skills = {
+            [11] = "", [12] = "", [13] = "", [14] = "",
+            [21] = "", [22] = "", [23] = "", [24] = "",
+            [41] = "", [42] = "", [43] = "", [44] = "",
+            [51] = "", [52] = "", [53] = "", [54] = "",
+        },
+    },
+
+    -- Ten RemoteEvent trong ReplicatedStorage (chi dung neu BAN la chu game
+    -- va co server script xu ly). nil = khong gui gi len server.
+    SERVER_REMOTE = nil,
+}
+
+local GEARS = {
+    [1] = {
+        name = "GEAR 1",
+        accent = Color3.fromRGB(255, 205, 120),
+        skills = {
+            { name = "Gomu Pistol", cd = 3 },
+            { name = "Gomu Gatling", cd = 6 },
+            { name = "Gomu Bazooka", cd = 7 },
+            { name = "Gomu Whip", cd = 5 },
+        },
+    },
+    [2] = {
+        name = "GEAR 2",
+        accent = Color3.fromRGB(255, 60, 50),
+        skills = {
+            { name = "Jet Pistol", cd = 3 },
+            { name = "Jet Gatling", cd = 6 },
+            { name = "Red Hawk", cd = 8 },
+            { name = "Jet Stamp", cd = 5 },
+        },
+    },
+    [4] = {
+        name = "GEAR 4",
+        accent = Color3.fromRGB(190, 20, 20),
+        skills = {
+            { name = "Kong Gun", cd = 5 },
+            { name = "Rhino Schneider", cd = 7 },
+            { name = "Kong Organ", cd = 9 },
+            { name = "King Kong Gun", cd = 14 },
+        },
+    },
+    [5] = {
+        name = "GEAR 5",
+        accent = Color3.fromRGB(240, 240, 255),
+        skills = {
+            { name = "Dawn Pistol", cd = 3 },
+            { name = "Dawn Gatling", cd = 6 },
+            { name = "Bajrang Gun", cd = 14 },
+            { name = "Giant Form", cd = 30 },
+        },
+    },
+}
+local GEAR_ORDER = { 1, 2, 4, 5 }
+
+---------------------------------------------------------------------
+-- 2. STATE
+---------------------------------------------------------------------
+local State = {
+    gear = nil,   -- Gear dang bat hoac nil
+    tab = 2,      -- tab dang xem tren GUI
+    busy = false, -- dang bien hinh
+}
+local cdUntil = {}       -- [key] = thoi diem het hoi chieu
+local animToken = 0      -- huy animation cu
+local loopToken = 0      -- huy vong lap hieu ung cu
+local gearFx = {}        -- instance hieu ung gan len nhan vat
+local giantFx = {}       -- hieu ung tang cuong cua Giant Form
+local tempFx = {}        -- trail / hieu ung tam thoi cua skill
+local hairBackup = {}    -- backup toc
+local hakiBackup = {}    -- backup mau chi/tay chan (Haki)
+local savedSpeed = nil   -- toc do goc
+local scaleBackup, scaleToken = nil, 0
+
+local refreshUI, setStatus, toast -- dinh nghia o phan GUI
+
+---------------------------------------------------------------------
+-- 3. NHAN VAT
+---------------------------------------------------------------------
+local function getChar() return LP.Character end
+local function getHum()
+    local c = getChar()
+    return c and c:FindFirstChildOfClass("Humanoid")
+end
+local function getRoot()
+    local c = getChar()
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function charAlive()
+    local h, r = getHum(), getRoot()
+    return h ~= nil and r ~= nil and h.Health > 0
+end
+
+-- Lay danh sach part theo ten (ten R15 va R6 deu duoc, cai nao co thi lay)
+local function partsByNames(names)
+    local c = getChar()
+    local list = {}
+    if not c then return list end
+    for _, n in ipairs(names) do
+        local p = c:FindFirstChild(n)
+        if p and p:IsA("BasePart") then list[#list + 1] = p end
+    end
+    return list
+end
+
+local BODY_NAMES = { "UpperTorso", "Torso", "RightLowerLeg", "LeftLowerLeg", "Right Leg", "Left Leg" }
+local LEG_NAMES = { "RightLowerLeg", "LeftLowerLeg", "RightFoot", "LeftFoot", "Right Leg", "Left Leg" }
+local LIMB_NAMES = {
+    "RightUpperArm", "RightLowerArm", "RightHand", "LeftUpperArm", "LeftLowerArm", "LeftHand",
+    "RightUpperLeg", "RightLowerLeg", "RightFoot", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+    "Right Arm", "Left Arm", "Right Leg", "Left Leg",
+}
+local HAND_END = { "RightHand", "LeftHand", "Right Arm", "Left Arm", "RightFoot", "LeftFoot", "Right Leg", "Left Leg" }
+local HANDS_R = { "RightHand", "Right Arm" }
+local HANDS_B = { "RightHand", "LeftHand", "Right Arm", "Left Arm" }
+local FEET_R = { "RightFoot", "Right Leg" }
+local FEET_B = { "RightFoot", "LeftFoot", "Right Leg", "Left Leg" }
+
+---------------------------------------------------------------------
+-- 4. ANIMATION (xoay Motor6D.C0, khong dung animation ID)
+---------------------------------------------------------------------
+local Joints = {} -- key -> {motor, c0}
+local JOINT_NAMES = {
+    RS = { "RightShoulder" }, LS = { "LeftShoulder" },
+    RH = { "RightHip" }, LH = { "LeftHip" },
+    WA = { "Waist", "RootJoint" }, NK = { "Neck" },
+}
+
+local function bindJoints(char)
+    Joints = {}
+    if not char then return end
+    local byName = {}
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("Motor6D") then
+            byName[(d.Name:gsub("%s", ""))] = d
+        end
+    end
+    for key, names in pairs(JOINT_NAMES) do
+        for _, n in ipairs(names) do
+            local m = byName[n]
+            if m then
+                Joints[key] = { motor = m, c0 = m.C0 }
+                break
+            end
+        end
+    end
+end
+
+local function rot(x, y, z)
+    return CFrame.Angles(math.rad(x or 0), math.rad(y or 0), math.rad(z or 0))
+end
+
+-- Xoay trong khong gian than (dung cho ca R6 va R15)
+local function poseCF(j, rotCF)
+    local c = j.c0
+    return CFrame.new(c.Position) * rotCF * (c - c.Position)
+end
+
+local function tweenPose(pose, dur)
+    dur = math.max(dur or 0.1, 0.01)
+    for key, j in pairs(Joints) do
+        if j.motor.Parent then
+            local r = pose and pose[key]
+            local target = r and poseCF(j, r) or j.c0
+            TweenService:Create(j.motor, TweenInfo.new(dur, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), { C0 = target }):Play()
+        end
+    end
+end
+
+local function resetPoseInstant()
+    for _, j in pairs(Joints) do
+        if j.motor.Parent then j.motor.C0 = j.c0 end
+    end
+end
+
+-- Tu the chien dau (giu khi dang o Gear do)
+local STANCE = {
+    [1] = { WA = rot(12, 0, 0), RS = rot(40, 0, 12), LS = rot(40, 0, -12) },
+    [2] = { WA = rot(18, 0, 0), RS = rot(30, 0, 10), LS = rot(30, 0, -10), RH = rot(0, 0, 6), LH = rot(0, 0, -6) },
+    [4] = { WA = rot(14, 0, 0), RS = rot(10, 0, 28), LS = rot(10, 0, -28), RH = rot(0, 0, 8), LH = rot(0, 0, -8) },
+    [5] = { WA = rot(-6, 0, 0), RS = rot(0, 0, 35), LS = rot(0, 0, -35), NK = rot(-8, 0, 0) },
+}
+
+-- Phat chuoi keyframe: { {pose=, dur=, hold=, fn=}, ... }
+-- Ket thuc: ve tu the chien dau cua Gear (animation ket thuc ky nang)
+local function playSeq(seq, endGear)
+    animToken += 1
+    local my = animToken
+    for _, kf in ipairs(seq) do
+        if my ~= animToken or not charAlive() then return false end
+        tweenPose(kf.pose, kf.dur)
+        if kf.fn then task.spawn(kf.fn) end
+        task.wait(kf.dur + (kf.hold or 0))
+    end
+    if my == animToken then
+        tweenPose(STANCE[endGear or State.gear], 0.3)
+    end
+    return my == animToken
+end
+
+-- Cac mau animation dung chung
+local function seqPunch(side, fn)
+    local S = (side == "R") and "RS" or "LS"
+    local z = (side == "R") and 10 or -10
+    local tw = (side == "R") and 25 or -25
+    return {
+        { pose = { [S] = rot(-60, 0, z), WA = rot(0, tw, 0) }, dur = 0.12 },
+        { pose = { [S] = rot(90, 0, z / 2), WA = rot(0, -tw, 0) }, dur = 0.08, hold = 0.2, fn = fn },
+    }
+end
+
+local function seqPunchHeavy(fn, charge)
+    return {
+        { pose = { RS = rot(-80, 0, 10), WA = rot(30, 40, 0) }, dur = 0.25, fn = charge },
+        { pose = { RS = rot(90, 0, 5), WA = rot(38, -35, 0) }, dur = 0.1, hold = 0.28, fn = fn },
+    }
+end
+
+local function seqGatling(n, dt, fire)
+    local seq = {}
+    for i = 1, n do
+        local right = (i % 2 == 1)
+        local pose = right
+            and { RS = rot(90, 0, 5), LS = rot(-30, 0, -10), WA = rot(10, -20, 0) }
+            or { LS = rot(90, 0, -5), RS = rot(-30, 0, 10), WA = rot(10, 20, 0) }
+        seq[#seq + 1] = { pose = pose, dur = dt, hold = (i == n) and 0.15 or 0, fn = function() fire(i, right) end }
+    end
+    return seq
+end
+
+local function seqKick(fn)
+    return {
+        { pose = { RH = rot(-35, 0, 0), WA = rot(-10, 0, 0) }, dur = 0.15 },
+        { pose = { RH = rot(90, 0, 0), WA = rot(12, 0, 0) }, dur = 0.1, hold = 0.2, fn = fn },
+    }
+end
+
+local function seqBothForward(fn)
+    return {
+        { pose = { RS = rot(-70, 0, 10), LS = rot(-70, 0, -10), WA = rot(25, 0, 0) }, dur = 0.2 },
+        { pose = { RS = rot(90, 0, 4), LS = rot(90, 0, -4), WA = rot(-10, 0, 0) }, dur = 0.1, hold = 0.25, fn = fn },
+    }
+end
+
+local function seqOverhead(fn, charge)
+    return {
+        { pose = { RS = rot(175, 0, 10), LS = rot(175, 0, -10), WA = rot(-25, 0, 0) }, dur = 0.5, hold = 0.1, fn = charge },
+        { pose = { RS = rot(90, 0, 4), LS = rot(90, 0, -4), WA = rot(35, 0, 0) }, dur = 0.1, hold = 0.3, fn = fn },
+    }
+end
+
+local function seqArmsOut(fn)
+    return {
+        { pose = { RS = rot(0, 0, 100), LS = rot(0, 0, -100), WA = rot(-10, 0, 0) }, dur = 0.3, hold = 0.6, fn = fn },
+    }
+end
+
+-- Animation bien hinh (s(i) = ham kich hoat giai doan hieu ung i)
+local TRANSFORM_SEQ = {
+    [1] = function(s)
+        return {
+            { pose = { RS = rot(60, 0, 15), LS = rot(60, 0, -15), WA = rot(15, 0, 0) }, dur = 0.2, hold = 0.15 },
+        }
+    end,
+    [2] = function(s)
+        return {
+            -- ha trong tam, hai chan vung
+            { pose = { WA = rot(35, 0, 0), RH = rot(0, 0, 14), LH = rot(0, 0, -14), RS = rot(10, 0, 10), LS = rot(10, 0, -10) }, dur = 0.35 },
+            -- mot tay xuong gan dau goi, khoi do quanh chan
+            { pose = { WA = rot(38, 0, 0), RH = rot(0, 0, 14), LH = rot(0, 0, -14), RS = rot(25, 0, 4), LS = rot(-30, 0, -15) }, dur = 0.25, hold = 0.3, fn = s(1) },
+            -- co the cang len, khoi lan len toan than
+            { pose = { WA = rot(42, 0, 0), RH = rot(0, 0, 16), LH = rot(0, 0, -16), RS = rot(25, 0, 4), LS = rot(-30, 0, -15) }, dur = 0.3, hold = 0.3, fn = s(2) },
+            -- dung thang, hao quang do
+            { pose = { WA = rot(12, 0, 0), RS = rot(0, 0, 40), LS = rot(0, 0, -40) }, dur = 0.3, hold = 0.25, fn = s(3) },
+        }
+    end,
+    [4] = function(s)
+        return {
+            -- cui nguoi, hai tay gan mieng
+            { pose = { WA = rot(40, 0, 0), RS = rot(120, 0, 20), LS = rot(120, 0, -20) }, dur = 0.4, hold = 0.3 },
+            -- co the phong lon
+            { pose = { WA = rot(32, 0, 0), RS = rot(125, 0, 25), LS = rot(125, 0, -25) }, dur = 0.5, hold = 0.3, fn = s(1) },
+            -- Haki den tren tay chan
+            { pose = { WA = rot(20, 0, 0), RS = rot(0, 0, 60), LS = rot(0, 0, -60) }, dur = 0.3, hold = 0.25, fn = s(2) },
+            -- khoi trang + khi ap, tu the Boundman
+            { pose = { WA = rot(15, 0, 0), RS = rot(10, 0, 28), LS = rot(10, 0, -28) }, dur = 0.3, hold = 0.25, fn = s(3) },
+        }
+    end,
+    [5] = function(s)
+        return {
+            -- dung yen, anh sang trang
+            { pose = {}, dur = 0.5, hold = 0.2, fn = s(1) },
+            -- toc trang, khoi quanh dau vai
+            { pose = { NK = rot(-12, 0, 0), WA = rot(-10, 0, 0) }, dur = 0.3, hold = 0.2, fn = s(2) },
+            -- may, tia sang, tia set
+            { pose = { RS = rot(0, 0, 160), LS = rot(0, 0, -160), WA = rot(-15, 0, 0), NK = rot(-15, 0, 0) }, dur = 0.4, fn = s(3) },
+            { pose = { RS = rot(0, 0, 160), LS = rot(0, 0, -160), WA = rot(-15, 30, 0) }, dur = 0.2 },
+            { pose = { RS = rot(0, 0, 160), LS = rot(0, 0, -160), WA = rot(-15, -30, 0) }, dur = 0.2, hold = 0.15 },
+        }
+    end,
+}
+
+---------------------------------------------------------------------
+-- 5. HIEU UNG (FX helper)
+---------------------------------------------------------------------
+local fxFolder = Instance.new("Folder")
+fxFolder.Name = "LuffyGearFX"
+fxFolder.Parent = Workspace
+
+local function NSK(t, v) return NumberSequenceKeypoint.new(t, v) end
+
+local function mkPart(shape, size, color, cf, transp, material)
+    local p = Instance.new("Part")
+    p.Shape = shape or Enum.PartType.Ball
+    p.Anchored = true
+    p.CanCollide = false
+    p.CanQuery = false
+    p.CanTouch = false
+    p.CastShadow = false
+    p.Size = size
+    p.Color = color
+    p.Material = material or Enum.Material.Neon
+    p.Transparency = transp or 0
+    p.CFrame = cf
+    p.Parent = fxFolder
+    return p
+end
+
+local function playSound(id)
+    if id == nil or id == "" then return end
+    local root = getRoot()
+    if not root then return end
+    local s = Instance.new("Sound")
+    local str = tostring(id)
+    s.SoundId = string.find(str, "://") and str or ("rbxassetid://" .. str)
+    s.Volume = 1
+    s.Parent = root
+    s:Play()
+    Debris:AddItem(s, 6)
+end
+
+local function shake(mag, dur)
+    if not CONFIG.CAMERA_SHAKE then return end
+    local hum = getHum()
+    if not hum then return end
+    task.spawn(function()
+        local t0 = os.clock()
+        while os.clock() - t0 < dur and hum.Parent do
+            hum.CameraOffset = Vector3.new((math.random() - 0.5) * mag, (math.random() - 0.5) * mag, 0)
+            task.wait()
+        end
+        if hum.Parent then hum.CameraOffset = Vector3.zero end
+    end)
+end
+
+local function burst(pos, color, size)
+    local anchor = mkPart(Enum.PartType.Block, Vector3.one, color, CFrame.new(pos), 1)
+    local e = Instance.new("ParticleEmitter")
+    e.Color = ColorSequence.new(color)
+    e.Size = NumberSequence.new({ NSK(0, size * 0.4), NSK(1, size * 0.8) })
+    e.Transparency = NumberSequence.new({ NSK(0, 0.1), NSK(1, 1) })
+    e.Lifetime = NumberRange.new(0.4, 0.8)
+    e.Speed = NumberRange.new(8, 18)
+    e.SpreadAngle = Vector2.new(360, 360)
+    e.LightEmission = 0.6
+    e.Rate = 0
+    e.Parent = anchor
+    e:Emit(24)
+
+    local orb = mkPart(Enum.PartType.Ball, Vector3.one, color, CFrame.new(pos), 0.2)
+    TweenService:Create(orb, TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = Vector3.one * size * 2, Transparency = 1 }):Play()
+    Debris:AddItem(anchor, 1.2)
+    Debris:AddItem(orb, 0.6)
+end
+
+-- Vong song nam ngang (mat dat)
+local function ring(pos, color, radius)
+    local cf = CFrame.new(pos) * CFrame.Angles(0, 0, math.pi / 2)
+    local p = mkPart(Enum.PartType.Cylinder, Vector3.new(0.3, 2, 2), color, cf, 0.3)
+    TweenService:Create(p, TweenInfo.new(0.6, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+        { Size = Vector3.new(0.3, radius * 2, radius * 2), Transparency = 1 }):Play()
+    Debris:AddItem(p, 0.8)
+end
+
+-- Cac vong khi ap noi tiep nhau ve phia truoc (song khi ap / vet khi ap)
+local function windRings(origin, count, spacing, color, delay)
+    for i = 1, count do
+        task.delay((i - 1) * delay, function()
+            local cf = origin * CFrame.new(0, 0, -spacing * i) * CFrame.Angles(0, math.pi / 2, 0)
+            local p = mkPart(Enum.PartType.Cylinder, Vector3.new(0.3, 3, 3), color, cf, 0.35)
+            TweenService:Create(p, TweenInfo.new(0.45, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                { Size = Vector3.new(0.3, 8 + i * 2.5, 8 + i * 2.5), Transparency = 1 }):Play()
+            Debris:AddItem(p, 0.6)
+        end)
+    end
+end
+
+-- Vet chuyen dong (Trail) tren tay / chan trong thoi gian ngan
+local function motionTrail(names, color, dur)
+    for _, part in ipairs(partsByNames(names)) do
+        local a0 = Instance.new("Attachment")
+        a0.Position = Vector3.new(0, 0.6, 0)
+        a0.Parent = part
+        local a1 = Instance.new("Attachment")
+        a1.Position = Vector3.new(0, -0.6, 0)
+        a1.Parent = part
+        local t = Instance.new("Trail")
+        t.Attachment0 = a0
+        t.Attachment1 = a1
+        t.Color = ColorSequence.new(color)
+        t.Transparency = NumberSequence.new({ NSK(0, 0.1), NSK(1, 1) })
+        t.Lifetime = 0.35
+        t.LightEmission = 1
+        t.FaceCamera = true
+        t.Parent = part
+        tempFx[#tempFx + 1] = a0
+        tempFx[#tempFx + 1] = a1
+        tempFx[#tempFx + 1] = t
+        Debris:AddItem(t, dur + 0.6)
+        Debris:AddItem(a0, dur + 0.6)
+        Debris:AddItem(a1, dur + 0.6)
+    end
+end
+
+-- Tia set trang
+local function lightning(root)
+    local dir = Vector3.new(math.random() - 0.5, math.random() * 0.6, math.random() - 0.5)
+    if dir.Magnitude < 0.1 then return end
+    dir = dir.Unit
+    local prev = root.Position + dir * 2
+    for _ = 1, 5 do
+        local jitter = Vector3.new(math.random() - 0.5, math.random() - 0.5, math.random() - 0.5) * 3
+        local nxt = prev + dir * 2.2 + jitter
+        local len = (nxt - prev).Magnitude
+        if len > 0.1 then
+            local p = mkPart(Enum.PartType.Block, Vector3.new(0.12, 0.12, len),
+                Color3.fromRGB(235, 245, 255), CFrame.lookAt((prev + nxt) / 2, nxt), 0)
+            TweenService:Create(p, TweenInfo.new(0.25), { Transparency = 1 }):Play()
+            Debris:AddItem(p, 0.3)
+        end
+        prev = nxt
+    end
+end
+
+-- Nam dam bay ve phia truoc (co the co canh tay co gian)
+-- o = {size,color,dist,time,offset,material,fire,trail,light,ring,shake,arm,armColor}
+local function launchFist(o)
+    local root = getRoot()
+    if not root then return end
+    local origin = root.CFrame
+    local startCF = origin * (o.offset or CFrame.new(0, 0, -3))
+    local p = mkPart(Enum.PartType.Ball, Vector3.one * o.size, o.color, startCF, 0.05, o.material)
+
+    if o.fire then
+        local f = Instance.new("Fire")
+        f.Color = o.fire
+        f.SecondaryColor = Color3.fromRGB(255, 120, 0)
+        f.Size = math.min(o.size * 2, 30)
+        f.Heat = 8
+        f.Parent = p
+    end
+    if o.trail then
+        local e = Instance.new("ParticleEmitter")
+        e.Color = ColorSequence.new(o.trail)
+        e.Size = NumberSequence.new({ NSK(0, o.size), NSK(1, 0) })
+        e.Transparency = NumberSequence.new({ NSK(0, 0.3), NSK(1, 1) })
+        e.Lifetime = NumberRange.new(0.3, 0.6)
+        e.Speed = NumberRange.new(0, 1)
+        e.LightEmission = 0.5
+        e.Rate = 70
+        e.Parent = p
+    end
+    if o.light then
+        local l = Instance.new("PointLight")
+        l.Color = o.trail or o.color
+        l.Range = math.min(o.size * 3, 60)
+        l.Brightness = 4
+        l.Parent = p
+    end
+
+    local arm
+    local shoulder
+    if o.arm then
+        arm = mkPart(Enum.PartType.Block, Vector3.new(o.size * 0.45, o.size * 0.45, 1), o.armColor or o.color, startCF, 0.05, o.material)
+        local ox = o.offset and o.offset.Position.X or 0
+        shoulder = (origin * CFrame.new(ox, 0.5, -0.6)).Position
+    end
+
+    local function setAt(cf)
+        p.CFrame = cf
+        if arm and arm.Parent then
+            local a, b = shoulder, cf.Position
+            local L = (b - a).Magnitude
+            if L > 0.1 then
+                arm.Size = Vector3.new(arm.Size.X, arm.Size.Y, L)
+                arm.CFrame = CFrame.lookAt((a + b) / 2, b)
+            end
+        end
+    end
+
+    Debris:AddItem(p, o.time + 1.5)
+    if arm then Debris:AddItem(arm, o.time + 1.5) end
+    if o.shake then shake(o.shake, 0.3) end
+
+    task.spawn(function()
+        local t0 = os.clock()
+        while true do
+            local a = (os.clock() - t0) / o.time
+            if a >= 1 or not p.Parent then break end
+            setAt(startCF * CFrame.new(0, 0, -o.dist * a))
+            task.wait()
+        end
+        if not p.Parent then
+            if arm then arm:Destroy() end
+            return
+        end
+        local endCF = startCF * CFrame.new(0, 0, -o.dist)
+        setAt(endCF)
+        burst(endCF.Position, o.color, o.size * 1.4)
+        if o.ring then ring(endCF.Position, o.color, o.size * 3) end
+        if arm then -- thu tay ve
+            local t1 = os.clock()
+            while true do
+                local a = (os.clock() - t1) / 0.15
+                if a >= 1 or not p.Parent then break end
+                setAt(endCF:Lerp(startCF, a))
+                task.wait()
+            end
+            arm:Destroy()
+        end
+        p:Destroy()
+    end)
+end
+
+-- Chim ung bang lua (Red Hawk)
+local function launchHawk()
+    local root = getRoot()
+    if not root then return end
+    local startCF = root.CFrame * CFrame.new(1.2, -0.5, -3) * CFrame.Angles(math.rad(25), 0, 0)
+    local body = mkPart(Enum.PartType.Ball, Vector3.one * 3, Color3.fromRGB(255, 130, 20), startCF, 0.05)
+    local wingR = mkPart(Enum.PartType.Block, Vector3.new(5, 0.3, 2.5), Color3.fromRGB(255, 50, 30), startCF, 0.15)
+    local wingL = mkPart(Enum.PartType.Block, Vector3.new(5, 0.3, 2.5), Color3.fromRGB(255, 50, 30), startCF, 0.15)
+    for _, p in ipairs({ body, wingR, wingL }) do
+        local f = Instance.new("Fire")
+        f.Color = Color3.fromRGB(255, 70, 20)
+        f.SecondaryColor = Color3.fromRGB(255, 190, 40)
+        f.Size = (p == body) and 10 or 7
+        f.Heat = 10
+        f.Parent = p
+        Debris:AddItem(p, 2)
+    end
+    local dist, total = 50, 0.7
+    task.spawn(function()
+        local t0 = os.clock()
+        while true do
+            local a = (os.clock() - t0) / total
+            if a >= 1 or not body.Parent then break end
+            local cf = startCF * CFrame.new(0, 0, -dist * a)
+            local flap = math.sin(a * math.pi * 10) * 0.6
+            body.CFrame = cf
+            wingR.CFrame = cf * CFrame.new(2.8, 0, 0.3) * CFrame.Angles(0, 0, flap)
+            wingL.CFrame = cf * CFrame.new(-2.8, 0, 0.3) * CFrame.Angles(0, 0, -flap)
+            task.wait()
+        end
+        if body.Parent then
+            burst(body.Position, Color3.fromRGB(255, 90, 30), 6)
+            ring(body.Position, Color3.fromRGB(255, 90, 30), 10)
+        end
+        body:Destroy()
+        wingR:Destroy()
+        wingL:Destroy()
+    end)
+end
+
+---------------------------------------------------------------------
+-- 6. GEAR FX (bat / tat hieu ung)
+---------------------------------------------------------------------
+local function track_fx(inst)
+    gearFx[#gearFx + 1] = inst
+    return inst
+end
+
+local function newEmitter(parent, props, list)
+    local e = Instance.new("ParticleEmitter")
+    for k, v in pairs(props) do e[k] = v end
+    e.Parent = parent
+    list = list or gearFx
+    list[#list + 1] = e
+    return e
+end
+
+local function newHighlight(fill, fillT, outline, outT, list)
+    local c = getChar()
+    if not c then return end
+    local h = Instance.new("Highlight")
+    h.Adornee = c
+    h.FillColor = fill
+    h.FillTransparency = fillT
+    h.OutlineColor = outline
+    h.OutlineTransparency = outT
+    h.DepthMode = Enum.HighlightDepthMode.Occluded
+    h.Parent = c
+    list = list or gearFx
+    list[#list + 1] = h
+    return h
+end
+
+local function newLight(color, range, brightness, list)
+    local root = getRoot()
+    if not root then return end
+    local l = Instance.new("PointLight")
+    l.Color = color
+    l.Range = range
+    l.Brightness = brightness
+    l.Parent = root
+    list = list or gearFx
+    list[#list + 1] = l
+    return l
+end
+
+-- Vong lap hieu ung: dung khi loopToken doi (reset / doi Gear)
+local function startLoop(interval, fn)
+    local my = loopToken
+    task.spawn(function()
+        while my == loopToken and charAlive() do
+            pcall(fn)
+            task.wait(interval)
+        end
+    end)
+end
+
+local function smokeProps(c1, c2, s1, s2, rate)
+    return {
+        Color = ColorSequence.new(c1, c2),
+        Size = NumberSequence.new({ NSK(0, s1), NSK(1, s2) }),
+        Transparency = NumberSequence.new({ NSK(0, 0.35), NSK(1, 1) }),
+        Lifetime = NumberRange.new(0.8, 1.4),
+        Rate = rate,
+        Speed = NumberRange.new(2, 5),
+        SpreadAngle = Vector2.new(360, 360),
+        Acceleration = Vector3.new(0, 4, 0),
+        LightEmission = 0.4,
+        RotSpeed = NumberRange.new(-60, 60),
+    }
+end
+
+-- Toc trang (neu toc la accessory)
+local function setHairWhite(on)
+    if not on then
+        for h, b in pairs(hairBackup) do
+            if h.Parent then
+                h.Color = b.color
+                if b.tex ~= nil then h.TextureID = b.tex end
+                if b.mesh and b.mesh.Parent then
+                    b.mesh.TextureId = b.mtex
+                    b.mesh.VertexColor = b.vcol
+                end
+            end
+        end
+        hairBackup = {}
+        return
+    end
+    local c = getChar()
+    if not c then return end
+    for _, acc in ipairs(c:GetChildren()) do
+        if acc:IsA("Accessory") then
+            local isHair = false
+            pcall(function() isHair = (acc.AccessoryType == Enum.AccessoryType.Hair) end)
+            if not isHair and string.find(string.lower(acc.Name), "hair") then isHair = true end
+            local h = acc:FindFirstChild("Handle")
+            if isHair and h and h:IsA("BasePart") and not hairBackup[h] then
+                local b = { color = h.Color }
+                if h:IsA("MeshPart") then b.tex = h.TextureID end
+                local m = h:FindFirstChildOfClass("SpecialMesh")
+                if m then b.mesh, b.mtex, b.vcol = m, m.TextureId, m.VertexColor end
+                hairBackup[h] = b
+                h.Color = Color3.new(1, 1, 1)
+                if h:IsA("MeshPart") then h.TextureID = "" end
+                if m then
+                    m.TextureId = ""
+                    m.VertexColor = Vector3.new(1, 1, 1)
+                end
+            end
+        end
+    end
+end
+
+-- Haki den tren tay chan (Gear 4)
+local function setHaki(on)
+    if not on then
+        for p, b in pairs(hakiBackup) do
+            if p.Parent then
+                p.Color = b.color
+                p.Material = b.material
+            end
+        end
+        hakiBackup = {}
+        return
+    end
+    for _, p in ipairs(partsByNames(LIMB_NAMES)) do
+        if not hakiBackup[p] then
+            hakiBackup[p] = { color = p.Color, material = p.Material }
+            p.Color = Color3.fromRGB(14, 10, 12)
+            p.Material = Enum.Material.Slate
+        end
+    end
+end
+
+-- Toc do
+local function applySpeed(gear)
+    local mult = CONFIG.SPEED_MULT[gear] or 1
+    local hum = getHum()
+    if not hum or mult == 1 then return end
+    if not savedSpeed then savedSpeed = hum.WalkSpeed end
+    hum.WalkSpeed = savedSpeed * mult
+end
+
+local function restoreSpeed()
+    local hum = getHum()
+    if hum and savedSpeed then hum.WalkSpeed = savedSpeed end
+    savedSpeed = nil
+end
+
+-- Phong to than (R15 co BodyScale values). Tra ve false neu rig khong ho tro.
+local SCALE_NAMES = { "BodyHeightScale", "BodyWidthScale", "BodyDepthScale", "HeadScale" }
+
+local function getScaleValues()
+    local hum = getHum()
+    if not hum then return nil end
+    local t = {}
+    for _, n in ipairs(SCALE_NAMES) do
+        local v = hum:FindFirstChild(n)
+        if not (v and v:IsA("NumberValue")) then return nil end
+        t[n] = v
+    end
+    return t
+end
+
+local function restoreScale()
+    scaleToken += 1
+    local vals = getScaleValues()
+    if scaleBackup and vals then
+        for n, v in pairs(vals) do
+            if scaleBackup[n] then v.Value = scaleBackup[n] end
+        end
+    end
+    scaleBackup = nil
+end
+
+-- f = {width, height, depth, head}; revertAfter = giay (nil = giu den khi reset)
+local function applyScale(f, revertAfter)
+    local vals = getScaleValues()
+    if not vals then return false end
+    if not scaleBackup then
+        scaleBackup = {}
+        for n, v in pairs(vals) do scaleBackup[n] = v.Value end
+    end
+    scaleToken += 1
+    local my = scaleToken
+    local target = {
+        BodyWidthScale = scaleBackup.BodyWidthScale * f.width,
+        BodyHeightScale = scaleBackup.BodyHeightScale * f.height,
+        BodyDepthScale = scaleBackup.BodyDepthScale * f.depth,
+        HeadScale = scaleBackup.HeadScale * f.head,
+    }
+    local start = {}
+    for n, v in pairs(vals) do start[n] = v.Value end
+
+    task.spawn(function()
+        local steps = 12
+        for i = 1, steps do
+            if my ~= scaleToken then return end
+            for n, v in pairs(vals) do v.Value = start[n] + (target[n] - start[n]) * i / steps end
+            task.wait(0.03)
+        end
+        if revertAfter then
+            task.wait(revertAfter)
+            for i = 1, steps do -- thu nho tu tu ve kich thuoc goc
+                if my ~= scaleToken then return end
+                for n, v in pairs(vals) do v.Value = target[n] + (scaleBackup[n] - target[n]) * i / steps end
+                task.wait(0.03)
+            end
+            if my == scaleToken then restoreScale() end
+        end
+    end)
+    return true
+end
+
+local function clearList(list)
+    for _, i in ipairs(list) do
+        if i and i.Parent then pcall(function() i:Destroy() end) end
+    end
+    table.clear(list)
+end
+
+-- Tang cuong hao quang / may khi Giant Form
+local function giantBoost(on)
+    clearList(giantFx)
+    if not on then return end
+    newHighlight(Color3.new(1, 1, 1), 0.45, Color3.new(1, 1, 1), 0, giantFx)
+    newLight(Color3.fromRGB(255, 255, 255), 30, 4, giantFx)
+    for _, part in ipairs(partsByNames(BODY_NAMES)) do
+        newEmitter(part, {
+            Color = ColorSequence.new(Color3.new(1, 1, 1)),
+            Size = NumberSequence.new({ NSK(0, 5), NSK(1, 10) }),
+            Transparency = NumberSequence.new({ NSK(0, 0.3), NSK(1, 1) }),
+            Lifetime = NumberRange.new(1.5, 2.5),
+            Rate = 10,
+            Speed = NumberRange.new(2, 5),
+            SpreadAngle = Vector2.new(360, 360),
+            Acceleration = Vector3.new(0, 2, 0),
+            LightEmission = 0.15,
+        }, giantFx)
+    end
+end
+
+-- Xoa toan bo hieu ung Gear (khong nhan doi)
+local function clearGearFx()
+    loopToken += 1
+    clearList(gearFx)
+end
+
+-- FX[gear] = danh sach cac giai doan, duoc goi theo thu tu trong luc bien hinh
+local FX = {}
+
+FX[1] = {} -- Gear 1: khong co hao quang / hieu ung Gear
+
+FX[2] = {
+    function() -- 1: khoi do quanh chan
+        for _, part in ipairs(partsByNames(LEG_NAMES)) do
+            newEmitter(part, smokeProps(Color3.fromRGB(255, 70, 50), Color3.fromRGB(90, 90, 90), 1.2, 3, 22))
+        end
+    end,
+    function() -- 2: khoi lan len toan than + hoi nong
+        for _, part in ipairs(partsByNames(BODY_NAMES)) do
+            newEmitter(part, smokeProps(Color3.fromRGB(255, 70, 50), Color3.fromRGB(90, 90, 90), 1.2, 3, 18))
+        end
+        local torso = partsByNames({ "UpperTorso", "Torso" })[1]
+        if torso then
+            newEmitter(torso, {
+                Color = ColorSequence.new(Color3.fromRGB(255, 180, 120), Color3.fromRGB(255, 255, 255)),
+                Size = NumberSequence.new({ NSK(0, 3), NSK(1, 6) }),
+                Transparency = NumberSequence.new({ NSK(0, 0.85), NSK(1, 1) }),
+                Lifetime = NumberRange.new(1, 1.6),
+                Rate = 8,
+                Speed = NumberRange.new(1, 2),
+                SpreadAngle = Vector2.new(360, 360),
+                Acceleration = Vector3.new(0, 6, 0),
+            })
+        end
+    end,
+    function() -- 3: hao quang + anh sang do
+        newHighlight(Color3.fromRGB(255, 40, 30), 0.78, Color3.fromRGB(255, 60, 40), 0.25)
+        newLight(Color3.fromRGB(255, 60, 40), 12, 1.5)
+    end,
+}
+
+FX[4] = {
+    function() -- 1: co the phong to (neu rig ho tro)
+        applyScale(CONFIG.BOUNDMAN_SCALE, nil)
+        shake(0.6, 0.4)
+    end,
+    function() -- 2: Haki den + hoa van do tren tay chan
+        setHaki(true)
+        for _, part in ipairs(partsByNames(HAND_END)) do
+            newEmitter(part, {
+                Color = ColorSequence.new(Color3.fromRGB(255, 20, 20), Color3.fromRGB(80, 0, 0)),
+                Size = NumberSequence.new({ NSK(0, 0.6), NSK(1, 0) }),
+                Transparency = NumberSequence.new({ NSK(0, 0), NSK(1, 1) }),
+                Lifetime = NumberRange.new(0.4, 0.8),
+                Rate = 14,
+                Speed = NumberRange.new(1, 3),
+                SpreadAngle = Vector2.new(360, 360),
+                LightEmission = 1,
+            })
+        end
+    end,
+    function() -- 3: khoi trang + hao quang do sam + khi ap
+        newHighlight(Color3.fromRGB(10, 0, 0), 0.3, Color3.fromRGB(230, 0, 0), 0.1)
+        newLight(Color3.fromRGB(200, 0, 0), 14, 1.5)
+        for _, part in ipairs(partsByNames(BODY_NAMES)) do
+            newEmitter(part, smokeProps(Color3.fromRGB(255, 255, 255), Color3.fromRGB(190, 190, 190), 1.6, 3.6, 12))
+            newEmitter(part, smokeProps(Color3.fromRGB(200, 0, 0), Color3.fromRGB(0, 0, 0), 1.4, 3.2, 10))
+        end
+        local flip = false
+        startLoop(0.7, function()
+            local root = getRoot()
+            if not root then return end
+            flip = not flip
+            ring(root.Position - Vector3.new(0, 2.8, 0),
+                flip and Color3.fromRGB(190, 0, 0) or Color3.fromRGB(40, 0, 0), 11)
+        end)
+    end,
+}
+
+FX[5] = {
+    function() -- 1: anh sang trang quanh co the
+        newHighlight(Color3.new(1, 1, 1), 0.65, Color3.new(1, 1, 1), 0.1)
+        newLight(Color3.fromRGB(255, 255, 255), 18, 2.5)
+    end,
+    function() -- 2: toc trang + khoi quanh dau va vai
+        setHairWhite(true)
+        for _, part in ipairs(partsByNames({ "Head", "UpperTorso", "Torso" })) do
+            newEmitter(part, smokeProps(Color3.new(1, 1, 1), Color3.fromRGB(235, 235, 245), 1.4, 3.2, 14))
+        end
+    end,
+    function() -- 3: may trang, tia sang, tia set, particle anh sang
+        for _, part in ipairs(partsByNames(BODY_NAMES)) do
+            newEmitter(part, {
+                Color = ColorSequence.new(Color3.new(1, 1, 1)),
+                Size = NumberSequence.new({ NSK(0, 2.5), NSK(1, 5) }),
+                Transparency = NumberSequence.new({ NSK(0, 0.3), NSK(1, 1) }),
+                Lifetime = NumberRange.new(1.5, 2.5),
+                Rate = 8,
+                Speed = NumberRange.new(1, 3),
+                SpreadAngle = Vector2.new(360, 360),
+                Acceleration = Vector3.new(0, 1, 0),
+                LightEmission = 0.1,
+                RotSpeed = NumberRange.new(-30, 30),
+            })
+        end
+        local torso = partsByNames({ "UpperTorso", "Torso" })[1]
+        if torso then
+            newEmitter(torso, {
+                Color = ColorSequence.new(Color3.fromRGB(255, 250, 200)),
+                Size = NumberSequence.new({ NSK(0, 0.5), NSK(1, 0) }),
+                Transparency = NumberSequence.new({ NSK(0, 0), NSK(1, 1) }),
+                Lifetime = NumberRange.new(0.8, 1.4),
+                Rate = 20,
+                Speed = NumberRange.new(2, 6),
+                SpreadAngle = Vector2.new(360, 360),
+                Acceleration = Vector3.new(0, 3, 0),
+                LightEmission = 1,
+            })
+        end
+        local tick = 0
+        startLoop(0.35, function()
+            local root = getRoot()
+            if not root then return end
+            tick += 1
+            for _ = 1, 4 do -- tia sang
+                local dir = Vector3.new(math.random() - 0.5, math.random() * 0.8 - 0.2, math.random() - 0.5)
+                if dir.Magnitude > 0.1 then
+                    dir = dir.Unit
+                    local len = math.random(6, 11)
+                    local pos = root.Position + dir * (3 + len / 2)
+                    local p = mkPart(Enum.PartType.Block, Vector3.new(0.2, 0.2, len),
+                        Color3.fromRGB(255, 245, 170), CFrame.lookAt(pos, pos + dir), 0.1)
+                    TweenService:Create(p, TweenInfo.new(0.5), { Transparency = 1, Size = Vector3.new(0.05, 0.05, len) }):Play()
+                    Debris:AddItem(p, 0.6)
+                end
+            end
+            if tick % 2 == 0 then lightning(root) end -- tia set trang
+        end)
+    end,
+}
+
+---------------------------------------------------------------------
+-- 7. SKILL
+---------------------------------------------------------------------
+local SKIN = Color3.fromRGB(255, 205, 160)
+local RED = Color3.fromRGB(255, 50, 40)
+local ORANGE = Color3.fromRGB(255, 130, 20)
+local DARK = Color3.fromRGB(25, 25, 25)
+local DARKRED = Color3.fromRGB(160, 0, 0)
+local WHITE = Color3.new(1, 1, 1)
+local SUNGOLD = Color3.fromRGB(255, 245, 190)
+
+local SKILLS = {}
+
+-- GEAR 1 --------------------------------------------------------
+SKILLS[11] = function() -- Gomu Pistol (tay co gian)
+    playSeq(seqPunch("R", function()
+        motionTrail(HANDS_R, SKIN, 0.5)
+        launchFist({ size = 2.5, color = SKIN, material = Enum.Material.SmoothPlastic,
+            dist = 35, time = 0.22, offset = CFrame.new(1.5, 0, -3), arm = true })
+    end))
+end
+SKILLS[12] = function() -- Gomu Gatling
+    playSeq(seqGatling(10, 0.07, function(i, right)
+        if i == 1 then motionTrail(HANDS_B, SKIN, 0.8) end
+        local ox = (right and 1.5 or -1.5) + (math.random() - 0.5) * 2
+        launchFist({ size = 1.6, color = SKIN, material = Enum.Material.SmoothPlastic,
+            dist = 32, time = 0.2, offset = CFrame.new(ox, (math.random() - 0.5) * 2, -3) })
+    end))
+end
+SKILLS[13] = function() -- Gomu Bazooka (hai tay)
+    playSeq(seqBothForward(function()
+        motionTrail(HANDS_B, SKIN, 0.5)
+        for _, ox in ipairs({ -1.2, 1.2 }) do
+            launchFist({ size = 2.6, color = SKIN, material = Enum.Material.SmoothPlastic,
+                dist = 30, time = 0.22, offset = CFrame.new(ox, 0, -3), arm = true, ring = (ox > 0) })
+        end
+        shake(0.4, 0.2)
+    end))
+end
+SKILLS[14] = function() -- Gomu Whip (chan co gian)
+    playSeq(seqKick(function()
+        motionTrail(FEET_R, SKIN, 0.5)
+        launchFist({ size = 3, color = SKIN, material = Enum.Material.SmoothPlastic,
+            dist = 28, time = 0.2, offset = CFrame.new(0.8, -1.5, -3), arm = true, ring = true })
+    end))
+end
+
+-- GEAR 2 --------------------------------------------------------
+SKILLS[21] = function() -- Jet Pistol
+    playSeq(seqPunch("R", function()
+        motionTrail(HANDS_R, RED, 0.5)
+        launchFist({ size = 3, color = RED, dist = 40, time = 0.25, offset = CFrame.new(1.5, 0, -3), trail = RED })
+    end))
+end
+SKILLS[22] = function() -- Jet Gatling (nhieu nam dam ao)
+    playSeq(seqGatling(10, 0.07, function(i, right)
+        if i == 1 then motionTrail(HANDS_B, RED, 0.8) end
+        local ox = (right and 1.5 or -1.5) + (math.random() - 0.5) * 2
+        launchFist({ size = 1.6, color = RED, dist = 35, time = 0.2,
+            offset = CFrame.new(ox, (math.random() - 0.5) * 2, -3), trail = RED })
+    end))
+end
+SKILLS[23] = function() -- Red Hawk
+    playSeq({
+        { pose = { RS = rot(-80, 0, 10), WA = rot(0, 45, 0) }, dur = 0.2, fn = function()
+            motionTrail(HANDS_R, ORANGE, 0.7)
+        end },
+        { pose = { RS = rot(100, 0, 5), WA = rot(0, -50, 0) }, dur = 0.1, hold = 0.25, fn = launchHawk },
+    })
+end
+SKILLS[24] = function() -- Jet Stamp
+    playSeq(seqKick(function()
+        motionTrail(FEET_R, RED, 0.5)
+        local root = getRoot()
+        if not root then return end
+        local front = (root.CFrame * CFrame.new(0, -2.8, -6)).Position
+        ring(front, RED, 9)
+        burst(front, RED, 5)
+        launchFist({ size = 3, color = RED, dist = 28, time = 0.2, offset = CFrame.new(0, -1.5, -3), trail = RED })
+        shake(0.4, 0.2)
+    end))
+end
+
+-- GEAR 4 --------------------------------------------------------
+SKILLS[41] = function() -- Kong Gun
+    playSeq(seqPunchHeavy(function()
+        local root = getRoot()
+        motionTrail(HANDS_R, DARKRED, 0.6)
+        launchFist({ size = 7, color = DARK, material = Enum.Material.Slate, fire = DARKRED,
+            dist = 55, time = 0.4, offset = CFrame.new(0, 0, -5), trail = DARKRED, ring = true, shake = 0.8 })
+        if root then windRings(root.CFrame, 3, 5, DARKRED, 0.06) end
+    end))
+end
+SKILLS[42] = function() -- Rhino Schneider
+    playSeq({
+        { pose = { RH = rot(-70, 0, 0), LH = rot(-70, 0, 0), WA = rot(30, 0, 0) }, dur = 0.25 },
+        { pose = { RH = rot(90, 0, 0), LH = rot(90, 0, 0), WA = rot(40, 0, 0) }, dur = 0.1, hold = 0.3, fn = function()
+            local root = getRoot()
+            motionTrail(FEET_B, DARKRED, 0.6)
+            launchFist({ size = 6, color = DARK, material = Enum.Material.Slate, fire = DARKRED,
+                dist = 45, time = 0.35, offset = CFrame.new(0, -1.2, -4), trail = DARKRED, ring = true, shake = 0.8 })
+            if root then windRings(root.CFrame, 4, 6, Color3.new(1, 1, 1), 0.05) end
+        end },
+    })
+end
+SKILLS[43] = function() -- Kong Organ
+    playSeq(seqGatling(16, 0.06, function(i, right)
+        if i == 1 then motionTrail(HANDS_B, DARKRED, 1) end
+        local ox = (right and 2.5 or -2.5) + (math.random() - 0.5) * 1.5
+        launchFist({ size = 3.5, color = DARK, material = Enum.Material.Slate, fire = DARKRED,
+            dist = 45, time = 0.25, offset = CFrame.new(ox, (math.random() - 0.5) * 2, -4), trail = DARKRED })
+        if i % 4 == 0 then -- Haki do den lien tuc
+            local root = getRoot()
+            if root then burst(root.Position + Vector3.new(0, 1, 0), DARKRED, 4) end
+        end
+    end))
+end
+SKILLS[44] = function() -- King Kong Gun
+    playSeq(seqOverhead(function()
+        local root = getRoot()
+        motionTrail(HANDS_B, DARKRED, 0.8)
+        launchFist({ size = 14, color = DARK, material = Enum.Material.Slate, fire = DARKRED,
+            dist = 70, time = 0.6, offset = CFrame.new(0, 2, -7), trail = DARKRED, ring = true, shake = 1.4 })
+        if root then
+            ring(root.Position - Vector3.new(0, 2.8, 0), DARKRED, 16)
+            windRings(root.CFrame, 5, 7, DARKRED, 0.06)
+        end
+    end, function() -- tap trung nang luong
+        shake(0.5, 0.6)
+        for _, part in ipairs(partsByNames(HANDS_B)) do
+            local e = Instance.new("ParticleEmitter")
+            e.Color = ColorSequence.new(Color3.fromRGB(255, 20, 20), Color3.fromRGB(20, 0, 0))
+            e.Size = NumberSequence.new({ NSK(0, 1), NSK(1, 0) })
+            e.Lifetime = NumberRange.new(0.4, 0.7)
+            e.Rate = 120
+            e.Speed = NumberRange.new(3, 8)
+            e.SpreadAngle = Vector2.new(360, 360)
+            e.LightEmission = 1
+            e.Parent = part
+            tempFx[#tempFx + 1] = e
+            Debris:AddItem(e, 0.7)
+        end
+    end))
+end
+
+-- GEAR 5 --------------------------------------------------------
+SKILLS[51] = function() -- Dawn Pistol (tay vuon manh kieu hoat hinh)
+    playSeq(seqPunch("R", function()
+        motionTrail(HANDS_R, WHITE, 0.6)
+        launchFist({ size = 4, color = WHITE, dist = 45, time = 0.3, offset = CFrame.new(1.5, 0, -3),
+            trail = WHITE, arm = true, ring = true })
+    end))
+end
+SKILLS[52] = function() -- Dawn Gatling
+    playSeq(seqGatling(12, 0.065, function(i, right)
+        if i == 1 then motionTrail(HANDS_B, WHITE, 0.9) end
+        local ox = (right and 2 or -2) + (math.random() - 0.5) * 2
+        launchFist({ size = 2.4, color = WHITE, dist = 40, time = 0.22,
+            offset = CFrame.new(ox, (math.random() - 0.5) * 2, -3), trail = WHITE })
+        if i % 3 == 0 then
+            local root = getRoot()
+            if root then burst(root.Position + Vector3.new(0, 1, 0), WHITE, 4) end -- may theo nhan vat
+        end
+    end))
+end
+SKILLS[53] = function() -- Bajrang Gun
+    playSeq(seqOverhead(function()
+        local root = getRoot()
+        motionTrail(HANDS_B, SUNGOLD, 0.9)
+        launchFist({ size = 22, color = WHITE, dist = 90, time = 0.9, offset = CFrame.new(0, 4, -10),
+            trail = SUNGOLD, light = true, ring = true, shake = 1.6 })
+        if root then
+            ring(root.Position - Vector3.new(0, 2.8, 0), WHITE, 18)
+            windRings(root.CFrame, 6, 9, WHITE, 0.07)
+        end
+    end, function() -- ap luc anh sang truoc khi dam
+        shake(0.5, 0.6)
+        local root = getRoot()
+        if root then burst(root.Position + Vector3.new(0, 4, 0), SUNGOLD, 6) end
+    end))
+end
+SKILLS[54] = function() -- Giant Form
+    playSeq(seqArmsOut(function()
+        local root = getRoot()
+        if root then
+            ring(root.Position - Vector3.new(0, 2.8, 0), WHITE, 16)
+            burst(root.Position, WHITE, 8)
+        end
+        shake(0.8, 0.4)
+        local s = CONFIG.GIANT_SCALE
+        local ok = applyScale({ width = s, height = s, depth = s, head = s }, CONFIG.GIANT_TIME)
+        giantBoost(true)
+        task.delay(CONFIG.GIANT_TIME + 0.8, function() giantBoost(false) end)
+        if not ok then setStatus("Giant Form: R15 needed for size (visual only)") end
+    end))
+end
+
+local function notifyServer(key)
+    local name = CONFIG.SERVER_REMOTE
+    if not name then return end
+    local r = ReplicatedStorage:FindFirstChild(name)
+    if r and r:IsA("RemoteEvent") then
+        local root = getRoot()
+        r:FireServer(key, root and root.CFrame)
+    end
+end
+
+local function useSkill(gear, idx)
+    if State.gear ~= gear then
+        setStatus("Transform to " .. GEARS[gear].name .. " first!")
+        return
+    end
+    if State.busy or not charAlive() then return end
+    local key = gear * 10 + idx
+    local now = os.clock()
+    if cdUntil[key] and cdUntil[key] > now then return end
+    local skill = GEARS[gear].skills[idx]
+    cdUntil[key] = now + skill.cd
+    setStatus(skill.name .. "!")
+    toast(string.upper(skill.name) .. "!", GEARS[gear].accent)
+    playSound(CONFIG.SOUNDS.skills[key])
+    notifyServer(key)
+    task.spawn(function()
+        local ok, err = pcall(SKILLS[key])
+        if not ok then warn("[LuffyGear] skill error: " .. tostring(err)) end
+    end)
+end
+
+---------------------------------------------------------------------
+-- 8. TRANSFORM / RESET
+---------------------------------------------------------------------
+local function resetForm(silent)
+    animToken += 1
+    State.busy = false
+    clearGearFx()
+    clearList(giantFx)
+    clearList(tempFx)
+    restoreScale()
+    restoreSpeed()
+    setHairWhite(false)
+    setHaki(false)
+    resetPoseInstant()
+    fxFolder:ClearAllChildren()
+    local hum = getHum()
+    if hum then hum.CameraOffset = Vector3.zero end
+    State.gear = nil
+    cdUntil = {}
+    if refreshUI then refreshUI() end
+    if not silent then setStatus("Form reset") end
+end
+
+local function transformTo(gear)
+    if State.busy then return end
+    if not charAlive() then
+        setStatus("Character not ready")
+        return
+    end
+    if State.gear == gear then
+        setStatus("Already in " .. GEARS[gear].name)
+        return
+    end
+
+    -- Don dep Gear cu truoc (khong de hieu ung bi nhan doi)
+    clearGearFx()
+    clearList(giantFx)
+    restoreScale()
+    restoreSpeed()
+    setHairWhite(false)
+    setHaki(false)
+    State.gear = nil
+    State.busy = true
+    refreshUI()
+    setStatus("Transforming...")
+    toast(GEARS[gear].name, GEARS[gear].accent)
+    playSound(CONFIG.SOUNDS.transform[gear])
+
+    local fired = {}
+    local function stage(i)
+        return function()
+            if fired[i] then return end
+            fired[i] = true
+            local f = FX[gear][i]
+            if f then
+                local ok, err = pcall(f)
+                if not ok then warn("[LuffyGear] fx error: " .. tostring(err)) end
+            end
+        end
+    end
+
+    task.spawn(function()
+        local done = playSeq(TRANSFORM_SEQ[gear](stage), gear)
+        if not done then
+            State.busy = false -- bi huy (reset / chet)
+            refreshUI()
+            return
+        end
+        State.gear = gear
+        for i = 1, #FX[gear] do stage(i)() end -- dam bao du moi giai doan
+        applySpeed(gear)
+        State.busy = false
+        refreshUI()
+        setStatus("Form: " .. GEARS[gear].name)
+    end)
+end
+
+-- Kiem tra khi hoi sinh
+local function onCharacter(char)
+    resetForm(true)
+    local hum = char:WaitForChild("Humanoid", 10)
+    char:WaitForChild("HumanoidRootPart", 10)
+    task.wait(0.2) -- doi rig tai xong
+    bindJoints(char)
+    if hum then
+        track(hum.Died:Connect(function()
+            resetForm(true)
+            setStatus("Defeated - reset")
+        end))
+    end
+    setStatus("Ready")
+end
+
+---------------------------------------------------------------------
+-- 9. GUI
+---------------------------------------------------------------------
+local GOLD = Color3.fromRGB(255, 196, 40)
+local CRIMSON = Color3.fromRGB(190, 30, 40)
+
+local function getGuiParent()
+    local ok, h = pcall(function() return gethui and gethui() end)
+    if ok and h then return h end
+    local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok2 and cg then return cg end
+    return LP:WaitForChild("PlayerGui")
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "LuffyGearSystemV1"
+gui.ResetOnSpawn = false -- GUI khong mat khi respawn
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+local okParent = pcall(function() gui.Parent = getGuiParent() end)
+if not okParent or not gui.Parent then
+    gui.Parent = LP:WaitForChild("PlayerGui")
+end
+
+local function corner(obj, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = (typeof(r) == "UDim") and r or UDim.new(0, r)
+    c.Parent = obj
+end
+
+local function stroke(obj, color, thickness, transp)
+    local s = Instance.new("UIStroke")
+    s.Color = color
+    s.Thickness = thickness
+    s.Transparency = transp or 0
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = obj
+    return s
+end
+
+local function pressEffect(btn, getBase)
+    local function to(c)
+        TweenService:Create(btn, TweenInfo.new(0.12), { BackgroundColor3 = c }):Play()
+    end
+    btn.MouseEnter:Connect(function() to(getBase():Lerp(Color3.new(1, 1, 1), 0.12)) end)
+    btn.MouseLeave:Connect(function() to(getBase()) end)
+    btn.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            to(getBase():Lerp(Color3.new(1, 1, 1), 0.28))
+        end
+    end)
+    btn.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            to(getBase())
+        end
+    end)
+    return to
+end
+
+-- MENU CHINH
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.fromOffset(300, 294)
+main.Position = UDim2.fromOffset(24, 60)
+main.BackgroundColor3 = Color3.fromRGB(24, 12, 12)
+main.BackgroundTransparency = 0.08
+main.BorderSizePixel = 0
+main.Parent = gui
+corner(main, 14)
+stroke(main, GOLD, 2)
+do
+    local g = Instance.new("UIGradient")
+    g.Color = ColorSequence.new(Color3.fromRGB(60, 14, 18), Color3.fromRGB(14, 8, 10))
+    g.Rotation = 90
+    g.Parent = main
+end
+
+-- Thanh tieu de (keo tha)
+local dragHandle = Instance.new("Frame")
+dragHandle.Size = UDim2.new(1, -74, 0, 36)
+dragHandle.BackgroundTransparency = 1
+dragHandle.Active = true
+dragHandle.Parent = main
+
+local title = Instance.new("TextLabel")
+title.BackgroundTransparency = 1
+title.Position = UDim2.fromOffset(12, 0)
+title.Size = UDim2.new(1, -12, 1, 0)
+title.Font = Enum.Font.Bangers
+title.TextSize = 20
+title.TextColor3 = GOLD
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Text = "LUFFY GEAR SYSTEM V1"
+title.Parent = dragHandle
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(58, 26)
+closeBtn.AnchorPoint = Vector2.new(1, 0.5)
+closeBtn.Position = UDim2.new(1, -8, 0, 18)
+closeBtn.BackgroundColor3 = CRIMSON
+closeBtn.AutoButtonColor = false
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 12
+closeBtn.TextColor3 = WHITE
+closeBtn.Text = "CLOSE"
+closeBtn.Parent = main
+corner(closeBtn, 8)
+pressEffect(closeBtn, function() return CRIMSON end)
+
+-- Tab Gear (Gear 1 / 2 / 4 / 5)
+local tabs = {}
+do
+    local row = Instance.new("Frame")
+    row.BackgroundTransparency = 1
+    row.Position = UDim2.fromOffset(10, 44)
+    row.Size = UDim2.new(1, -20, 0, 32)
+    row.Parent = main
+    local lay = Instance.new("UIListLayout")
+    lay.FillDirection = Enum.FillDirection.Horizontal
+    lay.Padding = UDim.new(0, 5)
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.Parent = row
+
+    for i, g in ipairs(GEAR_ORDER) do
+        local b = Instance.new("TextButton")
+        b.LayoutOrder = i
+        b.Size = UDim2.new(1 / #GEAR_ORDER, -4, 1, 0)
+        b.AutoButtonColor = false
+        b.BackgroundColor3 = Color3.fromRGB(34, 20, 20)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 12
+        b.TextColor3 = WHITE
+        b.Text = GEARS[g].name
+        b.Parent = row
+        corner(b, 8)
+        local st = stroke(b, Color3.fromRGB(90, 60, 60), 1)
+
+        local dot = Instance.new("Frame") -- cham xanh = Gear dang bat
+        dot.Size = UDim2.fromOffset(8, 8)
+        dot.Position = UDim2.new(1, -11, 0, 3)
+        dot.BackgroundColor3 = Color3.fromRGB(0, 255, 130)
+        dot.Visible = false
+        dot.Parent = b
+        corner(dot, UDim.new(1, 0))
+
+        tabs[g] = { btn = b, stroke = st, dot = dot }
+        b.Activated:Connect(function()
+            State.tab = g
+            refreshUI()
+        end)
+    end
+end
+
+-- 4 nut skill (2x2)
+local skillBtns = {}
+for i = 1, 4 do
+    local col = (i - 1) % 2
+    local rowi = math.floor((i - 1) / 2)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(137, 54)
+    b.Position = UDim2.fromOffset(10 + col * 143, 84 + rowi * 60)
+    b.AutoButtonColor = false
+    b.BackgroundColor3 = Color3.fromRGB(40, 20, 20)
+    b.Text = ""
+    b.ClipsDescendants = true
+    b.Parent = main
+    corner(b, 10)
+    local st = stroke(b, GOLD, 1.5)
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.Size = UDim2.new(1, -8, 0, 30)
+    nameLbl.Position = UDim2.fromOffset(4, 4)
+    nameLbl.Font = Enum.Font.GothamBold
+    nameLbl.TextSize = 14
+    nameLbl.TextColor3 = WHITE
+    nameLbl.TextWrapped = true
+    nameLbl.Parent = b
+
+    local cdInfo = Instance.new("TextLabel")
+    cdInfo.BackgroundTransparency = 1
+    cdInfo.Size = UDim2.new(1, -8, 0, 16)
+    cdInfo.Position = UDim2.new(0, 4, 1, -20)
+    cdInfo.Font = Enum.Font.Gotham
+    cdInfo.TextSize = 11
+    cdInfo.TextColor3 = Color3.fromRGB(220, 200, 160)
+    cdInfo.Parent = b
+
+    local overlay = Instance.new("Frame") -- thanh hoi chieu
+    overlay.AnchorPoint = Vector2.new(0, 1)
+    overlay.Position = UDim2.fromScale(0, 1)
+    overlay.Size = UDim2.fromScale(1, 0)
+    overlay.BackgroundColor3 = Color3.new(0, 0, 0)
+    overlay.BackgroundTransparency = 0.35
+    overlay.BorderSizePixel = 0
+    overlay.ZIndex = 3
+    overlay.Parent = b
+
+    local cdBig = Instance.new("TextLabel") -- bo dem hoi chieu
+    cdBig.BackgroundTransparency = 1
+    cdBig.Size = UDim2.fromScale(1, 1)
+    cdBig.Font = Enum.Font.GothamBold
+    cdBig.TextSize = 20
+    cdBig.TextColor3 = WHITE
+    cdBig.Text = ""
+    cdBig.ZIndex = 4
+    cdBig.Parent = b
+
+    local obj = { btn = b, stroke = st, name = nameLbl, info = cdInfo, overlay = overlay, big = cdBig, base = Color3.fromRGB(40, 20, 20) }
+    obj.tween = pressEffect(b, function() return obj.base end)
+    skillBtns[i] = obj
+    b.Activated:Connect(function() useSkill(State.tab, i) end)
+end
+
+-- TRANSFORM / RESET FORM
+local function actionButton(x, text, color, textColor, cb)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.fromOffset(137, 42)
+    b.Position = UDim2.fromOffset(x, 208)
+    b.AutoButtonColor = false
+    b.BackgroundColor3 = color
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 14
+    b.TextColor3 = textColor
+    b.Text = text
+    b.Parent = main
+    corner(b, 10)
+    stroke(b, GOLD, 1.5)
+    pressEffect(b, function() return color end)
+    b.Activated:Connect(cb)
+    return b
+end
+
+actionButton(10, "TRANSFORM", GOLD, Color3.fromRGB(40, 10, 10), function()
+    transformTo(State.tab)
+end)
+actionButton(153, "RESET FORM", CRIMSON, WHITE, function()
+    resetForm(false)
+end)
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.BackgroundTransparency = 1
+statusLabel.Position = UDim2.fromOffset(10, 260)
+statusLabel.Size = UDim2.new(1, -20, 0, 24)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 12
+statusLabel.TextColor3 = Color3.fromRGB(235, 220, 190)
+statusLabel.Text = "Ready"
+statusLabel.Parent = main
+
+setStatus = function(msg) statusLabel.Text = msg end
+
+-- Thong bao khi dung ky nang / bien hinh (giua man hinh, phia tren)
+local toastLbl = Instance.new("TextLabel")
+toastLbl.AnchorPoint = Vector2.new(0.5, 0)
+toastLbl.Position = UDim2.new(0.5, 0, 0, 56)
+toastLbl.Size = UDim2.fromOffset(320, 44)
+toastLbl.BackgroundTransparency = 1
+toastLbl.Font = Enum.Font.Bangers
+toastLbl.TextSize = 32
+toastLbl.TextColor3 = GOLD
+toastLbl.TextTransparency = 1
+toastLbl.TextStrokeColor3 = Color3.new(0, 0, 0)
+toastLbl.TextStrokeTransparency = 1
+toastLbl.Text = ""
+toastLbl.ZIndex = 10
+toastLbl.Parent = gui
+
+local toastToken = 0
+toast = function(text, color)
+    toastToken += 1
+    local my = toastToken
+    toastLbl.Text = text
+    toastLbl.TextColor3 = color or GOLD
+    toastLbl.TextTransparency = 0
+    toastLbl.TextStrokeTransparency = 0
+    task.delay(0.9, function()
+        if my ~= toastToken then return end
+        TweenService:Create(toastLbl, TweenInfo.new(0.4), { TextTransparency = 1, TextStrokeTransparency = 1 }):Play()
+    end)
+end
+
+refreshUI = function()
+    for _, g in ipairs(GEAR_ORDER) do
+        local t = tabs[g]
+        local selected = (State.tab == g)
+        t.btn.BackgroundColor3 = selected and GEARS[g].accent:Lerp(Color3.new(0, 0, 0), 0.55) or Color3.fromRGB(34, 20, 20)
+        t.stroke.Color = selected and GOLD or Color3.fromRGB(90, 60, 60)
+        t.stroke.Thickness = selected and 2 or 1
+        t.dot.Visible = (State.gear == g)
+    end
+    local gear = GEARS[State.tab]
+    local active = (State.gear == State.tab)
+    for i, s in ipairs(skillBtns) do
+        s.name.Text = gear.skills[i].name
+        s.base = active and gear.accent:Lerp(Color3.new(0, 0, 0), 0.6) or Color3.fromRGB(38, 30, 30)
+        s.tween(s.base)
+        s.stroke.Color = active and GOLD or Color3.fromRGB(100, 80, 60)
+    end
+end
+
+-- Cap nhat hoi chieu (chi 4 nut dang hien)
+track(RunService.Heartbeat:Connect(function()
+    if not main.Visible then return end
+    local gear = GEARS[State.tab]
+    local now = os.clock()
+    for i, s in ipairs(skillBtns) do
+        local key = State.tab * 10 + i
+        local left = (cdUntil[key] or 0) - now
+        local total = gear.skills[i].cd
+        if left > 0 then
+            s.overlay.Size = UDim2.fromScale(1, math.clamp(left / total, 0, 1))
+            s.big.Text = string.format("%.1f", left)
+        else
+            s.overlay.Size = UDim2.fromScale(1, 0)
+            s.big.Text = ""
+        end
+        s.info.Text = "CD " .. total .. "s"
+    end
+end))
+
+-- Nut noi (khi dong menu)
+local float = Instance.new("TextButton")
+float.Name = "Float"
+float.Size = UDim2.fromOffset(58, 58)
+float.Position = UDim2.fromOffset(16, 140)
+float.BackgroundColor3 = CRIMSON
+float.AutoButtonColor = false
+float.Font = Enum.Font.Bangers
+float.TextSize = 16
+float.TextColor3 = GOLD
+float.Text = "LUFFY"
+float.Visible = false
+float.Parent = gui
+corner(float, UDim.new(1, 0))
+stroke(float, GOLD, 3)
+
+-- Keo tha (cam ung + chuot), khong keo nham khi bam nut
+local function makeDraggable(handle, target, onTap)
+    local dragging, dragInput = false, nil
+    local startPos, startOffset, moved = nil, nil, false
+
+    track(handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            moved = false
+            dragInput = input
+            startPos = input.Position
+            startOffset = Vector2.new(target.Position.X.Offset, target.Position.Y.Offset)
+            local conn
+            conn = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    dragInput = nil
+                    if conn then conn:Disconnect() end
+                    if onTap and not moved then onTap() end
+                end
+            end)
+        end
+    end))
+
+    track(UIS.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input ~= dragInput and input.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+        local d = Vector2.new(input.Position.X - startPos.X, input.Position.Y - startPos.Y)
+        if not moved and d.Magnitude < 6 then return end
+        moved = true
+        local screen = gui.AbsoluteSize
+        local size = target.AbsoluteSize
+        local x = math.clamp(startOffset.X + d.X, 0, math.max(0, screen.X - size.X))
+        local y = math.clamp(startOffset.Y + d.Y, 0, math.max(0, screen.Y - size.Y))
+        target.Position = UDim2.fromOffset(x, y)
+    end))
+end
+
+makeDraggable(dragHandle, main, nil)
+makeDraggable(float, float, function()
+    float.Visible = false
+    main.Visible = true
+end)
+closeBtn.Activated:Connect(function()
+    main.Visible = false
+    float.Visible = true
+end)
+
+---------------------------------------------------------------------
+-- KHOI TAO + DON DEP
+---------------------------------------------------------------------
+track(LP.CharacterAdded:Connect(onCharacter))
+refreshUI()
+if LP.Character then
+    task.spawn(onCharacter, LP.Character)
+end
+
+ENV.__LuffyGearV1 = function()
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    pcall(resetForm, true)
+    pcall(function() fxFolder:Destroy() end)
+    pcall(function() gui:Destroy() end)
+end
+
+--[[
+    MAU SERVER (CHI DUNG TRONG GAME CUA BAN, Roblox Studio)
+    Dat trong ServerScriptService. Tao RemoteEvent ten "LuffySkill"
+    trong ReplicatedStorage roi dat CONFIG.SERVER_REMOTE = "LuffySkill".
+
+    local RS = game:GetService("ReplicatedStorage")
+    local remote = RS:WaitForChild("LuffySkill")
+    local last = {}
+    local COOLDOWN = { [11]=3, [12]=6, [13]=7, [14]=5, [21]=3, [22]=6, [23]=8, [24]=5,
+                       [41]=5, [42]=7, [43]=9, [44]=14, [51]=3, [52]=6, [53]=14, [54]=30 }
+
+    remote.OnServerEvent:Connect(function(player, key, cf)
+        if typeof(key) ~= "number" or not COOLDOWN[key] then return end
+        local now = os.clock()
+        last[player] = last[player] or {}
+        if last[player][key] and now - last[player][key] < COOLDOWN[key] then return end
+        last[player][key] = now
+        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        -- Server tu tinh vi tri/huong tu root, KHONG tin cf tu client.
+        -- Quet muc tieu (workspace:GetPartBoundsInBox...) va tru mau o day.
+    end)
+]]
